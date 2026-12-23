@@ -22,7 +22,6 @@ test('a service that ends reports its own reason', async () => {
   const process = child(); const ready = waitForReady(process);
   process.emit('message', { type: 'pentamark:sync:result' });
   process.emit('message', { type: 'pentamark:server-failed', error: 'host-already-open' });
-  process.emit('exit', 1);
   await assert.rejects(ready, /host-already-open/);
   assert.match(explain(new Error('host-already-open')), /Outro PentaMark/);
   await assert.rejects(waitForReady(Object.assign(new EventEmitter(), { exitCode: 3 })), /código 3/);
@@ -31,10 +30,13 @@ test('a service that ends reports its own reason', async () => {
 test('an occupied port moves this session to the next free one', async t => {
   const owner = createServer(); await new Promise(done => owner.listen(0, '127.0.0.1', done)); t.after(() => owner.close());
   const { port } = owner.address();
-  const result = await availablePort(port, '127.0.0.1');
+  const result = await availablePort(port, '127.0.0.1', { waitMs: 200 });
   assert.ok(result.port > port); assert.equal(result.reason, 'EADDRINUSE');
   await new Promise(done => owner.close(done));
   assert.deepEqual(await availablePort(port, '127.0.0.1'), { port, reason: '' });
+  const closing = createServer(); await new Promise(done => closing.listen(port, '127.0.0.1', done));
+  setTimeout(() => closing.close(), 300);
+  assert.deepEqual(await availablePort(port, '127.0.0.1', { waitMs: 10_000 }), { port, reason: '' });
 });
 
 test('the log records failures and an unwritable log never throws', t => {

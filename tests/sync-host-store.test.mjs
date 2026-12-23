@@ -9,7 +9,10 @@ import { Readable, Writable } from 'node:stream';
 import { spawn } from 'node:child_process';
 
 const moduleURL = new URL('../local/sync/host-service.mjs', import.meta.url);
-const implementation = existsSync(moduleURL) ? await import(moduleURL) : {};
+const loaded = existsSync(moduleURL) ? await import(moduleURL) : {};
+// sync-host-store-background.test.mjs repeats every case in the desktop's mode.
+const implementation = process.env.PM_TEST_BACKGROUND_INDEX
+  ? { ...loaded, createHostService: options => loaded.createHostService({ backgroundIndex: true, ...options }) } : loaded;
 async function fixture(t, options = {}) {
   assert.equal(typeof implementation.createHostService, 'function', 'host durable coordinator is required');
   const root = await mkdtemp(join(tmpdir(), 'pm-host-'));

@@ -109,7 +109,8 @@ export async function createHostService({ dataRoot, vaultRoot, maxFileBytes = 2 
   }
   // In the desktop the first copy of a large vault runs outside the queue, so
   // opening, reading and saving never wait for it. A queued scan then copies
-  // only the paths it was asked about plus what fits in a short time budget.
+  // only the paths it was asked about; the periodic one, what fits in a short
+  // time budget.
   const INLINE_BUDGET_MS = 250, INLINE_MAX_BYTES = 8 * 1024 * 1024;
   async function spaceGuard() {
     const disk = await statfs(root).catch(() => null);
@@ -121,9 +122,13 @@ export async function createHostService({ dataRoot, vaultRoot, maxFileBytes = 2 
     const deadline = Date.now() + INLINE_BUDGET_MS;
     const fits = backgroundIndex ? await spaceGuard() : null;
     const defer = backgroundIndex ? file => !wanted.has(file.pathKey)
-      && (paths && (Date.now() > deadline || file.size > INLINE_MAX_BYTES) || !fits(file.size)) : undefined;
-    const found = await scanVault(vaultRoot, objects, { index, defer });
-    index.save(found.deferred.size || found.diagnostics.length ? null : new Set(found.filter(f => f.blobHash).map(f => f.nativePath)));
+      && (wanted.size > 0 || paths && (Date.now() > deadline || file.size > INLINE_MAX_BYTES) || !fits(file.size)) : undefined;
+    const found = await scanVault(vaultRoot, objects, { index, defer, wanted: backgroundIndex && wanted.size ? wanted : null });
+    const unseen = path => {
+      for (let end = path.length; end > 0; end = path.lastIndexOf('/', end - 1)) if (found.deferred.has(path.slice(0, end))) return true;
+      return false;
+    };
+    if (!wanted.size) index.save(found.deferred.size || found.diagnostics.length ? null : new Set(found.filter(f => f.blobHash).map(f => f.nativePath)));
     const natives = new Map(db.prepare('SELECT entry_id,native_path,identity FROM native_entries').all().map(row => [row.entry_id, row]));
     const previous = entries().filter(e => !e.deleted);
     const nativeOf = entry => natives.get(entry.entryId)?.native_path ?? entry.path;
@@ -144,7 +149,7 @@ export async function createHostService({ dataRoot, vaultRoot, maxFileBytes = 2 
         }
         if (!native || native.native_path !== nativePath || native.identity !== identityText) saveNative.run(entryId, nativePath, identityText);
       }
-      for (const old of previous) if (!present.has(nativeOf(old)) && !found.deferred.has(nativeOf(old))
+      for (const old of previous) if (!present.has(nativeOf(old)) && !unseen(nativeOf(old))
         && !found.diagnostics.some(d => !d.path || nativeOf(old) === d.path || nativeOf(old).startsWith(d.path + '/'))) {
         record({ ...old, revision: randomUUID(), blobHash: null, byteLength: 0, deleted: true }); changed = true;
       }
@@ -155,7 +160,9 @@ export async function createHostService({ dataRoot, vaultRoot, maxFileBytes = 2 
         const group = grouped.get(key);
         if (group) group.push(entry); else grouped.set(key, [entry]);
       }
-      const diagnostics = found.diagnostics.map(diagnostic => [null, JSON.stringify(diagnostic)]);
+      // A restricted scan says nothing about problems elsewhere in the vault.
+      const elsewhere = found.deferred.size ? scanDiagnostics().filter(d => d.code !== 'path-collision' && d.path && unseen(d.path)) : [];
+      const diagnostics = [...new Set([...found.diagnostics, ...elsewhere].map(diagnostic => JSON.stringify(diagnostic)))].map(text => [null, text]);
       for (const [pathKey, group] of grouped) if (group.length > 1) {
         const conflictId = `scan:${createHash('sha256').update(group.map(e => e.revision).sort().join(':')).digest('hex')}`;
         const value = { conflictId, entryId: group[0].entryId, base: null, local: group[0], remote: group[1], reason: 'path-collision' };
@@ -171,15 +178,17 @@ export async function createHostService({ dataRoot, vaultRoot, maxFileBytes = 2 
       }
     });
   }
-  let indexing = null, closing = false;
+  let indexing = null, closing = false, foreground = 0;
+  const prioritized = async work => { foreground++; try { return await work(); } finally { foreground--; } };
+  const yieldToForeground = async () => { while (foreground && !closing) await new Promise(resolve => setTimeout(resolve, 50)); };
   function warmIndex() {
     if (!backgroundIndex || closing) return Promise.resolve();
     return indexing ??= (async () => {
       let copied = 0;
       const fits = await spaceGuard();
-      await scanVault(vaultRoot, objects, { index, concurrency: 2, stopped: () => closing, defer: file => {
+      await scanVault(vaultRoot, objects, { index, concurrency: 2, stopped: () => closing, turn: yieldToForeground, defer: file => {
         if (!fits(file.size)) return true;
-        onIndexProgress(++copied); return false;
+        onIndexProgress(++copied); if (copied % 100 === 0) index.save(); return false;
       } });
       if (!closing) index.save();
     })().finally(() => { indexing = null; });
@@ -469,9 +478,9 @@ export async function createHostService({ dataRoot, vaultRoot, maxFileBytes = 2 
       const wholeTree = ['move', 'delete'].includes(input.kind) && typeof input.path === 'string'
         && await safeNativePath(vaultRoot, input.path).then(lstat).then(info => info.isDirectory(), () => true);
       if (wholeTree) await warmIndex();
-      return serial(() => mutate(input, wholeTree));
+      return prioritized(() => serial(() => mutate(input, wholeTree)));
     },
-    apply: (op, options) => serial(async () => { await recoverInternal(); return applyInternal(op, options); }),
+    apply: (op, options) => prioritized(() => serial(async () => { await recoverInternal(); return applyInternal(op, options); })),
     recover: () => serial(recoverInternal),
     rescan: async () => { await warmIndex(); return serial(async () => { await recoverInternal(); await scan(backgroundIndex ? [] : null); }); },
     /** Immutable copy of one vault file for serving; must run inside read(). */
@@ -496,7 +505,7 @@ export async function createHostService({ dataRoot, vaultRoot, maxFileBytes = 2 
     close: async () => {
       closing = true;
       await indexing?.catch(() => {});
-      return serial(() => { if (!closed) { db.close(); releaseWriter(); closed = true; } });
+      return serial(() => { if (!closed) { index.save(); db.close(); releaseWriter(); closed = true; } });
     },
   };
   try { await service.recover(); if (!backgroundIndex) await service.rescan(); }

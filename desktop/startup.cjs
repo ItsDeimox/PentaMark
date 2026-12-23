@@ -32,8 +32,13 @@ function canListen(port, host) {
 
 /** Windows (Hyper-V, WSL) may reserve port ranges that change on every boot, and
  * another program may own the port. Neither may stop a local editor from opening. */
-async function availablePort(preferred, host, attempts = 40) {
+async function availablePort(preferred, host, { attempts = 40, waitMs = 2500 } = {}) {
   let reason = '';
+  // The previous session may still be closing; prefer keeping the usual address.
+  for (const deadline = Date.now() + waitMs; Date.now() < deadline;) {
+    if ((await canListen(preferred, host)).code !== 'EADDRINUSE') break;
+    await new Promise(resolve => setTimeout(resolve, 150));
+  }
   for (let port = preferred; port < preferred + attempts && port <= 65535; port++) {
     const result = await canListen(port, host);
     if (result.ok) return { port, reason };
@@ -47,7 +52,6 @@ async function availablePort(preferred, host, attempts = 40) {
  * a slow disk or a busy antivirus is not a failure. */
 function waitForReady(child, { slowMs = 20_000, onSlow = () => {} } = {}) {
   return new Promise((resolve, reject) => {
-    let failure = '';
     const slow = setInterval(() => onSlow(), slowMs);
     const finish = action => value => {
       clearInterval(slow);
@@ -57,9 +61,9 @@ function waitForReady(child, { slowMs = 20_000, onSlow = () => {} } = {}) {
     const ready = finish(resolve), fail = finish(reject);
     function message(value) {
       if (value?.type === 'pentamark:server-ready') ready();
-      else if (value?.type === 'pentamark:server-failed') failure = String(value.error || '');
+      else if (value?.type === 'pentamark:server-failed') fail(new Error(String(value.error || '')));
     }
-    function exit(code) { fail(new Error(failure || `O serviço local encerrou antes de abrir (código ${code}).`)); }
+    function exit(code) { fail(new Error(`O serviço local encerrou antes de abrir (código ${code}).`)); }
     function error(value) { fail(value); }
     child.on('message', message); child.once('exit', exit); child.once('error', error);
     // The child may already be gone when the caller starts waiting.
@@ -72,6 +76,7 @@ function explain(error) {
   if (/host-already-open/.test(text)) return 'Outro PentaMark já está usando este cofre. Feche a outra janela e abra novamente.';
   if (/EADDRINUSE|EACCES.*listen|listen.*EACCES/.test(text)) return 'Nenhuma porta local ficou livre para o PentaMark. Reinicie o computador e tente novamente.';
   if (/ENOSPC|disk is full/i.test(text)) return 'O disco está cheio. Libere espaço e abra novamente.';
+  if (/disk I\/O error|database disk image is malformed/.test(text)) return `O Windows não conseguiu ler ou gravar os dados do PentaMark. Verifique se o disco tem erros antes de continuar.\n${text}`;
   if (/unsupported-schema/.test(text)) return 'Os dados deste cofre foram criados por uma versão mais nova do PentaMark. Atualize o aplicativo.';
   if (/EPERM|EACCES|unable to open database/.test(text)) return `O Windows negou o acesso aos dados do PentaMark. Verifique a permissão da pasta ou o antivírus.\n${text}`;
   return text;

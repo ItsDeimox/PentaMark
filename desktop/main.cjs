@@ -20,6 +20,7 @@ let sharing=null, updater=null;
 let resolvedDataRoot = '';
 let missingVaultPath = '';
 let log = null;
+let quitting = false, reopening = false;
 
 function trustedFrame(event) {
   return Boolean(mainWindow && event.sender===mainWindow.webContents && event.senderFrame===mainWindow.webContents.mainFrame && localOrigin && new URL(event.senderFrame.url).origin===localOrigin);
@@ -160,6 +161,7 @@ const syncBridge = createSyncBridge({ getChild: () => serverProcess, trustedFram
 });
 ipcMain.handle('pentamark:sync', (event, command) => syncBridge.invoke(event, command));
 app.on('will-quit', () => syncBridge.close());
+app.on('quit', () => log?.info('Encerrado.'));
 
 function splashStatus(text) {
   if (!splashWindow || splashWindow.isDestroyed()) return;
@@ -243,6 +245,7 @@ async function createWindow() {
     },
   });
 
+  mainWindow.on("closed", () => { mainWindow = null; });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:/i.test(url)) void shell.openExternal(url);
     return { action: "deny" };
@@ -368,6 +371,9 @@ const hasSingleInstanceLock = app.requestSingleInstanceLock();
 if (!hasSingleInstanceLock) app.quit();
 app.on("second-instance", (_event,argv) => {
   deliverInvitation(argv);
+  // Opened again while the previous window is still closing on a slow disk: the
+  // new process has already given up, so this one must reopen the app.
+  if (quitting) { if (!reopening) { reopening = true; app.relaunch(); log?.info('Reabrindo após o encerramento.'); } return; }
   if (!mainWindow || !mainWindow.isVisible()) { splashWindow?.focus(); return; }
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.focus();
@@ -400,5 +406,7 @@ if (hasSingleInstanceLock) {
 let failing = false;
 app.on("window-all-closed", () => { if (!failing) app.quit(); });
 app.on("before-quit", () => {
+  quitting = true;
+  log?.info("Encerrando.");
   if (serverProcess && serverProcess.exitCode === null) serverProcess.kill();
 });

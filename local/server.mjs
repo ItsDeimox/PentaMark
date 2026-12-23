@@ -265,27 +265,7 @@ async function walkMarkdown(directory, prefix = "") {
 
 async function listNotes() {
   const notes = await walkMarkdown(NOTES_DIR);
-  return notes.sort((a, b) => a.path.localeCompare(b.path, "pt-BR"));
-}
-
-async function walkFolders(directory, prefix = "") {
-  const entries = await readdir(directory, { withFileTypes: true });
-  const output = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory() || entry.name.startsWith(".") || entry.name === "node_modules") continue;
-    const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
-    output.push(relativePath);
-    output.push(...await walkFolders(join(directory, entry.name), relativePath));
-  }
-  return output;
-}
-
-async function listFolders() {
-  const noteFolders = await walkFolders(NOTES_DIR);
-  if (CUSTOM_VAULT_DIR) return noteFolders.sort((a, b) => a.localeCompare(b, "pt-BR"));
-  const vaultFolders = (await walkFolders(VAULT_DIR))
-    .filter((path) => path !== "notes" && !path.startsWith("notes/"));
-  return [...new Set([...noteFolders, ...vaultFolders])].sort((a, b) => a.localeCompare(b, "pt-BR"));
+  return notes.sort((a, b) => comparePaths(a.path, b.path));
 }
 
 function assetKind(extension) {
@@ -296,24 +276,48 @@ function assetKind(extension) {
   return "file";
 }
 
-async function walkVaultFiles(directory = VAULT_DIR, prefix = "") {
-  const entries = await readdir(directory, { withFileTypes: true });
-  const output = [];
-  for (const entry of entries) {
-    if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
-    const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
+async function walkVault(directory = VAULT_DIR, prefix = "", output = { files: [], folders: [] }) {
+  const entries = (await readdir(directory, { withFileTypes: true })).filter((entry) => !entry.name.startsWith(".") && entry.name !== "node_modules");
+  const found = await Promise.all(entries.map(async (entry) => {
     const fullPath = join(directory, entry.name);
-    if (entry.isDirectory()) output.push(...await walkVaultFiles(fullPath, relativePath));
-    if (entry.isFile()) {
-      const fileStat = await stat(fullPath);
-      output.push({ path: relativePath, fullPath, modified: fileStat.mtimeMs, size: fileStat.size });
-    }
+    if (!entry.isFile()) return null;
+    // A file may be removed by another program between listing and reading it.
+    const fileStat = await stat(fullPath).catch((error) => { if (error.code === "ENOENT") return null; throw error; });
+    return fileStat && { path: prefix + entry.name, fullPath, modified: fileStat.mtimeMs, size: fileStat.size };
+  }));
+  output.files.push(...found.filter(Boolean));
+  for (const entry of entries) if (entry.isDirectory()) {
+    output.folders.push(prefix + entry.name);
+    await walkVault(join(directory, entry.name), `${prefix}${entry.name}/`, output);
   }
   return output;
 }
 
+async function walkVaultFiles() {
+  return (await walkVault()).files;
+}
+
+/** Notes, folders and assets from a single pass over the disk. */
+async function listVault() {
+  const { files, folders } = await walkVault();
+  const root = CUSTOM_VAULT_DIR ? "" : "notes/";
+  const byPath = (a, b) => comparePaths(a.path, b.path);
+  return {
+    notes: files.filter((file) => file.path.startsWith(root) && file.path.toLowerCase().endsWith(".md"))
+      .map((file) => ({ path: file.path.slice(root.length), title: basename(file.path, extname(file.path)), modified: file.modified, size: file.size })).sort(byPath),
+    assets: assetsFrom(files),
+    folders: [...new Set(folders.filter((path) => path !== "notes" || CUSTOM_VAULT_DIR)
+      .map((path) => root && path.startsWith(root) ? path.slice(root.length) : path))].sort(comparePaths),
+  };
+}
+
+const comparePaths = new Intl.Collator("pt-BR").compare;
+
 async function listAssets() {
-  const files = await walkVaultFiles();
+  return assetsFrom(await walkVaultFiles());
+}
+
+function assetsFrom(files) {
   return files
     .filter((file) => !file.path.toLowerCase().endsWith(".md"))
     .map((file) => {
@@ -327,7 +331,7 @@ async function listAssets() {
         size: file.size,
       };
     })
-    .sort((a, b) => a.path.localeCompare(b.path, "pt-BR"));
+    .sort((a, b) => comparePaths(a.path, b.path));
 }
 
 async function writeNote(fullPath, notePath, content, makeBackup = true, expectedRevision) {
@@ -844,7 +848,7 @@ async function handleApi(req, res, url) {
   }
   if (url.pathname === "/api/state" && req.method === "GET") {
     const connections = connectedClients();
-    const files = await hostService.read(async () => ({ notes: await listNotes(), assets: await listAssets(), folders: await listFolders() }));
+    const files = await hostService.read(listVault);
     json(res, 200, {
       app: "PentaMark",
       protocolVersion: 6,
@@ -1324,8 +1328,20 @@ export async function initializeVaultHost() {
   await mkdir(DATA_DIR, { recursive: true });
   config = await loadConfig();
   runtimePort = Number(process.env.PENTAMARK_PORT) || Number(config.port);
-  hostService = await createHostService({ dataRoot: DATA_DIR, vaultRoot: VAULT_DIR,
-    getMaxFileBytes: currentMaxFileBytes, backgroundIndex: true });
+  // Reopening right after closing finds the previous process still releasing its
+  // lock. The desktop is single-instance, so waiting is safe and usually brief.
+  const lockDeadline = Date.now() + (process.env.PENTAMARK_DESKTOP === "1" ? 60_000 : 0);
+  for (;;) {
+    try {
+      hostService = await createHostService({ dataRoot: DATA_DIR, vaultRoot: VAULT_DIR,
+        getMaxFileBytes: currentMaxFileBytes, backgroundIndex: true });
+      break;
+    } catch (error) {
+      // SQLite reports the same handover as a busy or failing file on Windows.
+      if (!/host-already-open|database is locked|disk I\/O error/.test(error.message) || Date.now() > lockDeadline) throw error;
+      await new Promise(resolveWait => setTimeout(resolveWait, 250));
+    }
+  }
   try {
     await ensureVault();
     const handler = await createSyncHandler({ host: hostService, maxFileBytes: currentMaxFileBytes,

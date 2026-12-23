@@ -170,6 +170,9 @@ test('packaged Windows: manual replica boots offline, saves, restarts, rejects s
       t.diagnostic(`Native failure evidence: ${output}.json; screenshot: ${typeof screenshot === 'string' ? screenshot : JSON.stringify(screenshot)}`);
     }
     async function launch() {
+      // The app waits briefly for its usual port. Holding it keeps the local
+      // service from starting until the IPC observer below is attached.
+      if (!reservation.listening) await new Promise((held, reject) => { reservation.once('error', reject); reservation.listen(localPort, '127.0.0.1', held); });
       app = await _electron.launch({ executablePath: build.exe, env, timeout: 30_000,
         args: [`--host-resolver-rules=MAP ${unavailableName} 127.0.0.1`] });
       // Observe real parent->server IPC before the renderer exists. The original
@@ -201,6 +204,7 @@ test('packaged Windows: manual replica boots offline, saves, restarts, rejects s
         ChildProcess.prototype.spawn = function(...args) { const result = spawn.apply(this, args); observe(this); return result; };
         for (const handle of process._getActiveHandles()) if (handle instanceof ChildProcess) observe(handle);
       });
+      await closeServer(reservation);
       app.process().stdout?.on('data', chunk => { processLog = (processLog + chunk).slice(-16_000); });
       app.process().stderr?.on('data', chunk => { processLog = (processLog + chunk).slice(-16_000); });
       app.context().on('request', request => {
