@@ -1,11 +1,12 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { mkdir, readdir } from 'node:fs/promises';
+import { mkdir, readdir, lstat, statfs } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { openDatabase, transaction, acquireWriter } from './database.mjs';
 import { createObjectStore } from './objects.mjs';
-import { publicPath, safeNativePath } from './paths.mjs';
+import { normalizePath, publicPath, safeNativePath } from './paths.mjs';
 import { scanVault } from './scan.mjs';
+import { createFileIndex } from './file-index.mjs';
 import { applyFileIntent, verifyFileIntent, directoryIdentity } from './file-journal.mjs';
 
 const parse = row => row ? JSON.parse(row.version) : null;
@@ -35,7 +36,7 @@ function validate(operation, vaultId) {
     after: a === null ? null : { path: a.path, kind: a.kind, blobHash: a.blobHash, byteLength: a.byteLength }, dependsOn: [...operation.dependsOn] };
 }
 
-export async function createHostService({ dataRoot, vaultRoot, maxFileBytes = 2 * 1024 * 1024 * 1024, getMaxFileBytes = () => maxFileBytes, interrupt = async () => {} }) {
+export async function createHostService({ dataRoot, vaultRoot, maxFileBytes = 2 * 1024 * 1024 * 1024, getMaxFileBytes = () => maxFileBytes, interrupt = async () => {}, backgroundIndex = false, reserveBytes = 1024 ** 3, onIndexProgress = () => {} }) {
   const currentLimit = () => {
     const value = typeof getMaxFileBytes === 'function' ? getMaxFileBytes() : NaN;
     if (!Number.isSafeInteger(value) || value < 1) throw new Error('invalid-file-limit');
@@ -60,12 +61,13 @@ export async function createHostService({ dataRoot, vaultRoot, maxFileBytes = 2 
   const root = join(privateRoot, 'hosts', identity.vaultId);
   await mkdir(root, { recursive: true });
   const releaseWriter = acquireWriter(join(root, 'writer.sqlite'));
-  let db, epoch, objects;
+  let db, epoch, objects, index;
   try {
     db = openDatabase(join(root, 'store.sqlite'));
     db.prepare('INSERT OR IGNORE INTO vaults VALUES (?,?,?)').run(identity.vaultId, identity.serverId, randomUUID());
     epoch = db.prepare('SELECT epoch FROM vaults').get().epoch;
     objects = await createObjectStore(join(root, 'objects'));
+    index = await createFileIndex({ db, objects });
   } catch (error) {
     try { db?.close(); } finally { releaseWriter(); }
     throw error;
@@ -105,38 +107,82 @@ export async function createHostService({ dataRoot, vaultRoot, maxFileBytes = 2 
     db.prepare('INSERT OR REPLACE INTO entries VALUES (?,?,?)').run(version.entryId, publicPath(version.path).pathKey, JSON.stringify(version));
     db.prepare('INSERT INTO change_log(version) VALUES (?)').run(JSON.stringify(version));
   }
-  async function scan() {
-    const found = await scanVault(vaultRoot, objects);
-    const previous = entries();
+  // In the desktop the first copy of a large vault runs outside the queue, so
+  // opening, reading and saving never wait for it. A queued scan then copies
+  // only the paths it was asked about plus what fits in a short time budget.
+  const INLINE_BUDGET_MS = 250, INLINE_MAX_BYTES = 8 * 1024 * 1024;
+  async function spaceGuard() {
+    const disk = await statfs(root).catch(() => null);
+    let free = disk ? disk.bavail * disk.bsize - reserveBytes : Infinity;
+    return size => size <= free && (free -= size, true);
+  }
+  async function scan(paths = null) {
+    const wanted = new Set((paths ?? []).filter(Boolean).map(path => normalizePath(path).pathKey));
+    const deadline = Date.now() + INLINE_BUDGET_MS;
+    const fits = backgroundIndex ? await spaceGuard() : null;
+    const defer = backgroundIndex ? file => !wanted.has(file.pathKey)
+      && (paths && (Date.now() > deadline || file.size > INLINE_MAX_BYTES) || !fits(file.size)) : undefined;
+    const found = await scanVault(vaultRoot, objects, { index, defer });
+    index.save(found.deferred.size || found.diagnostics.length ? null : new Set(found.filter(f => f.blobHash).map(f => f.nativePath)));
+    const natives = new Map(db.prepare('SELECT entry_id,native_path,identity FROM native_entries').all().map(row => [row.entry_id, row]));
+    const previous = entries().filter(e => !e.deleted);
+    const nativeOf = entry => natives.get(entry.entryId)?.native_path ?? entry.path;
+    const byNative = new Map(previous.map(e => [nativeOf(e), e]));
+    const present = new Set(found.map(f => f.nativePath));
     transaction(db, () => {
+      let changed = false;
+      const saveNative = db.prepare('INSERT OR REPLACE INTO native_entries VALUES (?,?,?)');
       for (const observed of found) {
         const { nativePath, nativeIdentity, ...file } = observed;
-        const old = previous.find(e => !e.deleted && nativeFor(e) === nativePath);
+        const old = byNative.get(nativePath);
         const entryId = old?.entryId ?? randomUUID();
+        const identityText = nativeIdentity ? JSON.stringify(nativeIdentity) : null;
+        const native = old && natives.get(entryId);
         if (!old || old.kind !== file.kind || old.blobHash !== file.blobHash || old.byteLength !== file.byteLength
-          || (nativeRecord(old)?.identity && nativeRecord(old).identity !== JSON.stringify(nativeIdentity)))
-          record({ ...file, entryId, revision: randomUUID(), deleted: false });
-        db.prepare('INSERT OR REPLACE INTO native_entries VALUES (?,?,?)').run(entryId, nativePath, nativeIdentity ? JSON.stringify(nativeIdentity) : null);
+          || (native?.identity && native.identity !== identityText)) {
+          record({ ...file, entryId, revision: randomUUID(), deleted: false }); changed = true;
+        }
+        if (!native || native.native_path !== nativePath || native.identity !== identityText) saveNative.run(entryId, nativePath, identityText);
       }
-      for (const old of previous) if (!old.deleted && !found.some(f => f.nativePath === nativeFor(old))
-        && !found.diagnostics.some(d => !d.path || nativeFor(old) === d.path || nativeFor(old).startsWith(d.path + '/')))
-        record({ ...old, revision: randomUUID(), blobHash: null, byteLength: 0, deleted: true });
-      db.exec('DELETE FROM scan_diagnostics');
-      for (const diagnostic of found.diagnostics)
-        db.prepare('INSERT INTO scan_diagnostics VALUES (?,?)').run(randomUUID(), JSON.stringify(diagnostic));
+      for (const old of previous) if (!present.has(nativeOf(old)) && !found.deferred.has(nativeOf(old))
+        && !found.diagnostics.some(d => !d.path || nativeOf(old) === d.path || nativeOf(old).startsWith(d.path + '/'))) {
+        record({ ...old, revision: randomUUID(), blobHash: null, byteLength: 0, deleted: true }); changed = true;
+      }
+      const active = changed ? entries().filter(e => !e.deleted) : previous;
       const grouped = new Map();
-      for (const entry of entries().filter(e => !e.deleted)) {
+      for (const entry of active) {
         const key = publicPath(entry.path).pathKey;
-        grouped.set(key, [...(grouped.get(key) ?? []), entry]);
+        const group = grouped.get(key);
+        if (group) group.push(entry); else grouped.set(key, [entry]);
       }
+      const diagnostics = found.diagnostics.map(diagnostic => [null, JSON.stringify(diagnostic)]);
       for (const [pathKey, group] of grouped) if (group.length > 1) {
         const conflictId = `scan:${createHash('sha256').update(group.map(e => e.revision).sort().join(':')).digest('hex')}`;
         const value = { conflictId, entryId: group[0].entryId, base: null, local: group[0], remote: group[1], reason: 'path-collision' };
         db.prepare('INSERT OR IGNORE INTO conflicts VALUES (?,?)').run(conflictId, JSON.stringify(value));
-        db.prepare('INSERT INTO scan_diagnostics VALUES (?,?)').run(conflictId, JSON.stringify({ code: 'path-collision', path: group[0].path,
-          pathKey, conflictId, entryIds: group.map(e => e.entryId), nativePaths: group.map(nativeFor) }));
+        diagnostics.push([conflictId, JSON.stringify({ code: 'path-collision', path: group[0].path,
+          pathKey, conflictId, entryIds: group.map(e => e.entryId), nativePaths: group.map(nativeFor) })]);
+      }
+      // An idle vault must not cause a durable write on every periodic scan.
+      const saved = db.prepare('SELECT diagnostic FROM scan_diagnostics').all().map(row => row.diagnostic).sort();
+      if (JSON.stringify(saved) !== JSON.stringify(diagnostics.map(d => d[1]).sort())) {
+        db.exec('DELETE FROM scan_diagnostics');
+        for (const [id, diagnostic] of diagnostics) db.prepare('INSERT INTO scan_diagnostics VALUES (?,?)').run(id ?? randomUUID(), diagnostic);
       }
     });
+  }
+  let indexing = null, closing = false;
+  function warmIndex() {
+    if (!backgroundIndex || closing) return Promise.resolve();
+    return indexing ??= (async () => {
+      let copied = 0;
+      const fits = await spaceGuard();
+      await scanVault(vaultRoot, objects, { index, concurrency: 2, stopped: () => closing, defer: file => {
+        if (!fits(file.size)) return true;
+        onIndexProgress(++copied); return false;
+      } });
+      if (!closing) index.save();
+    })().finally(() => { indexing = null; });
   }
   function remember(op, result) {
     db.prepare('INSERT INTO applied_ops VALUES (?,?,?,?)').run(op.replicaId, op.opId, JSON.stringify(op), JSON.stringify(result));
@@ -203,7 +249,7 @@ export async function createHostService({ dataRoot, vaultRoot, maxFileBytes = 2 
           continue;
         }
         if (!['external-change', 'EEXIST', 'ENOTEMPTY'].includes(error.code || error.message)) throw error;
-        await scan();
+        await scan([intent.beforeNativePath, intent.before?.path, intent.desiredNativePath, intent.desired.path]);
         conflict(intent.operation, head(intent.operation.entryId), error.code || error.message, intent.intentId);
       }
     }
@@ -235,7 +281,10 @@ export async function createHostService({ dataRoot, vaultRoot, maxFileBytes = 2 
         const row = db.prepare('SELECT result FROM applied_ops WHERE replica_id=? AND op_id=?').get(op.replicaId, dependency);
         if (!row || JSON.parse(row.result).status !== 'applied') return { opId: op.opId, status: 'blocked', errorCode: 'dependency-not-applied' };
       }
-      await scan(); // All real files are captured before checking the conditional revision.
+      // The real files this operation touches are always observed before checking
+      // the conditional revision.
+      const known = head(op.entryId);
+      await scan([known && nativeFor(known), known?.path, op.after?.path]);
       const current = head(op.entryId);
       const relevantPaths = [current && nativeFor(current), op.after?.path].filter(Boolean);
       const diagnostic = scanDiagnostics().find(d => d.code !== 'path-collision' && relevantPaths.some(p => !d.path || p === d.path || p.startsWith(d.path + '/')));
@@ -291,7 +340,7 @@ export async function createHostService({ dataRoot, vaultRoot, maxFileBytes = 2 
         if (prior) result = JSON.parse(prior.result);
         else if (!step.scaffoldId) result = await applyInternal(op);
         else {
-          await scan();
+          await scan([op.after?.path]);
           const current = head(op.entryId), scaffold = head(step.scaffoldId);
           const originalOwnership = scaffold && ownership(scaffold.revision);
           if (current?.revision !== op.baseRevision || !scaffold || scaffold.deleted || !originalOwnership
@@ -320,11 +369,11 @@ export async function createHostService({ dataRoot, vaultRoot, maxFileBytes = 2 
     }
     plan.status = 'completed'; savePlan(plan); return plan.result;
   }
-  async function mutate({ kind, path, newPath, content, blob, expectedRevision, createOnly = false }) {
+  async function mutate({ kind, path, newPath, content, blob, expectedRevision, createOnly = false }, wholeTree) {
     const requestedNativePath = path.replace(/\\/g, '/');
     path = publicPath(path).path;
     if (newPath) newPath = publicPath(newPath).path;
-    await recoverInternal(); await scan();
+    await recoverInternal(); await scan(wholeTree ? null : [requestedNativePath, newPath]);
     const destination = kind === 'move' ? newPath : ['put', 'mkdir'].includes(kind) ? path : null;
     if (destination && destinationCollision(destination))
       throw Object.assign(new Error('Conflict: path-collision'), { statusCode: 409 });
@@ -415,14 +464,26 @@ export async function createHostService({ dataRoot, vaultRoot, maxFileBytes = 2 
     pendingPlans: () => plans().filter(p => p.status !== 'completed'),
     hello: async () => ({ protocol: 1, ...identity, epoch, maxFileBytes: currentLimit(), chunkBytes: 1048576 }),
     read: callback => serial(async () => { await recoverInternal(); return callback(); }),
-    mutate: input => serial(() => mutate(input)),
+    mutate: async input => {
+      // Folder operations authorize an exact child set, so every child must be known.
+      const wholeTree = ['move', 'delete'].includes(input.kind) && typeof input.path === 'string'
+        && await safeNativePath(vaultRoot, input.path).then(lstat).then(info => info.isDirectory(), () => true);
+      if (wholeTree) await warmIndex();
+      return serial(() => mutate(input, wholeTree));
+    },
     apply: (op, options) => serial(async () => { await recoverInternal(); return applyInternal(op, options); }),
     recover: () => serial(recoverInternal),
-    rescan: () => serial(async () => { await recoverInternal(); await scan(); }),
-    openSnapshot: () => serial(async () => {
+    rescan: async () => { await warmIndex(); return serial(async () => { await recoverInternal(); await scan(backgroundIndex ? [] : null); }); },
+    /** Immutable copy of one vault file for serving; must run inside read(). */
+    pin: async nativePath => {
+      const full = await safeNativePath(vaultRoot, nativePath);
+      const info = await lstat(full, { bigint: true });
+      return index.lookup(nativePath, info) ?? index.capture(nativePath, full, info);
+    },
+    openSnapshot: async () => { await warmIndex(); return serial(async () => {
       await recoverInternal(); await scan();
       return { snapshotToken: randomUUID(), atCursor: cursor(), entries: entries(), pageCursor: null };
-    }),
+    }); },
     readChanges: (fromCursor, limit = 100) => serial(async () => {
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10000) throw new Error('invalid-limit');
       const value = fromCursor ?? `${epoch}:0`;
@@ -432,9 +493,13 @@ export async function createHostService({ dataRoot, vaultRoot, maxFileBytes = 2 
       const rows = db.prepare('SELECT CAST(sequence AS TEXT) AS n,version FROM change_log WHERE sequence>? ORDER BY sequence LIMIT ?').all(BigInt(sequence), limit);
       return { fromCursor: value, nextCursor: `${epoch}:${rows.at(-1)?.n ?? sequence}`, entries: rows.map(parse) };
     }),
-    close: () => serial(() => { if (!closed) { db.close(); releaseWriter(); closed = true; } }),
+    close: async () => {
+      closing = true;
+      await indexing?.catch(() => {});
+      return serial(() => { if (!closed) { db.close(); releaseWriter(); closed = true; } });
+    },
   };
-  try { await service.recover(); await service.rescan(); }
+  try { await service.recover(); if (!backgroundIndex) await service.rescan(); }
   catch (e) { try { db.close(); } finally { releaseWriter(); } throw e; }
   return service;
 }

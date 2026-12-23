@@ -6,7 +6,6 @@ import { networkInterfaces } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
-import { handleMcpRequest } from "./mcp-bridge.mjs";
 import { createHostService } from "./sync/host-service.mjs";
 import { normalizePath, safeNativePath } from "./sync/paths.mjs";
 import { createSyncHandler } from "./sync/routes.mjs";
@@ -777,7 +776,7 @@ async function serveFile(req, res, filePath, explicitType) {
     if (!fileStat.isFile()) throw new Error("Arquivo não encontrado");
     const contentType = explicitType || MIME_TYPES[extname(selected).toLowerCase()] || "application/octet-stream";
     if (insideDirectory(selected, VAULT_DIR)) {
-      const blob = await hostService.objects.capture(await safeNativePath(VAULT_DIR, hostPath(selected)));
+      const blob = await hostService.pin(hostPath(selected));
       return { fileStat: { ...fileStat, size: blob.byteLength }, contentType, path: hostService.objects.path(blob.blobHash), cache: selected.startsWith(ASSETS_DIR) };
     }
     return { fileStat, contentType, path: selected, cache: false };
@@ -1259,6 +1258,8 @@ export async function requestHandler(req, res) {
         return;
       }
       const body = JSON.parse((await readRawBody(req, 2 * 1024 * 1024)).toString("utf8") || "{}");
+      // Large bundle used only by the optional AI bridge; do not delay opening for it.
+      const { handleMcpRequest } = await import("./mcp-bridge.mjs");
       await handleMcpRequest(req, res, body, mcpBridge(req));
       return;
     }
@@ -1322,9 +1323,9 @@ function openBrowser(url) {
 export async function initializeVaultHost() {
   await mkdir(DATA_DIR, { recursive: true });
   config = await loadConfig();
-  runtimePort = Number(config.port);
+  runtimePort = Number(process.env.PENTAMARK_PORT) || Number(config.port);
   hostService = await createHostService({ dataRoot: DATA_DIR, vaultRoot: VAULT_DIR,
-    getMaxFileBytes: currentMaxFileBytes });
+    getMaxFileBytes: currentMaxFileBytes, backgroundIndex: true });
   try {
     await ensureVault();
     const handler = await createSyncHandler({ host: hostService, maxFileBytes: currentMaxFileBytes,
@@ -1357,15 +1358,20 @@ async function start() {
 
   const server = createServer(requestHandler);
   // Active rescan is authoritative even when no filesystem watcher fires.
-  let scanning = false;
-  const scanTimer = setInterval(async () => {
-    if (scanning) return;
-    scanning = true;
-    try { await hostService.rescan(); }
-    catch (error) { console.warn(`[PentaMark] Sync scan: ${error.message}`); }
-    finally { scanning = false; }
-  }, 5000);
-  scanTimer.unref();
+  // The pause grows with the cost of the last scan, so a very large vault or a
+  // slow disk never spends most of its time being scanned.
+  let scanTimer, stopped = false;
+  const scheduleScan = delay => {
+    if (stopped) return;
+    scanTimer = setTimeout(async () => {
+      const started = Date.now();
+      try { await hostService.rescan(); }
+      catch (error) { if (!stopped) console.warn(`[PentaMark] Sync scan: ${error.message}`); }
+      scheduleScan(Math.max(5000, Math.min(60_000, (Date.now() - started) * 10)));
+    }, delay);
+    scanTimer.unref();
+  };
+  const stopScanning = () => { stopped = true; clearTimeout(scanTimer); };
   server.requestTimeout = 0;
   server.headersTimeout = 60_000;
   // A failed listen must reject start(), not merely set exitCode while the
@@ -1379,7 +1385,7 @@ async function start() {
       });
     });
   } catch (error) {
-    clearInterval(scanTimer);
+    stopScanning();
     await new Promise(resolveClosed => server.close(() => resolveClosed()));
     throw error;
   }
@@ -1399,7 +1405,7 @@ async function start() {
     if (error.code === "EADDRINUSE") console.error(`\nA porta ${runtimePort} já está em uso. Talvez o PentaMark já esteja aberto.`);
     else console.error(error);
     process.exitCode = 1;
-    clearInterval(scanTimer);
+    stopScanning();
     server.closeAllConnections();
     server.close(() => {
       void closeVaultHost()
@@ -1409,7 +1415,7 @@ async function start() {
   });
 
   const shutdown = () => {
-    clearInterval(scanTimer);
+    stopScanning();
     for (const client of sseClients.values()) {
       for (const response of client.responses) response.end();
     }
@@ -1418,11 +1424,19 @@ async function start() {
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
+  if (process.env.PENTAMARK_DESKTOP === "1" && typeof process.send === "function") {
+    // If the desktop dies, do not keep its port and vault lock: that would block
+    // the next launch.
+    process.once("disconnect", shutdown);
+    process.send({ type: "pentamark:server-ready" });
+  }
+  scheduleScan(1500);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) start().catch(async (error) => {
   console.error(`\n[PentaMark] ${error.message}\n`);
   process.exitCode = 1;
+  if (process.env.PENTAMARK_DESKTOP === "1" && process.connected) process.send({ type: "pentamark:server-failed", error: `${error.code || ""} ${error.message}`.trim() });
   try { await closeVaultHost(); }
   catch (cleanupError) { console.error(`[PentaMark] Cleanup: ${cleanupError.message}`); }
   finally { if (process.connected) process.disconnect(); }

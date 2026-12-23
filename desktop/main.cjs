@@ -3,10 +3,10 @@ const { createTailscaleSharing } = require('./tailscale.cjs');
 const { createUpdater } = require('./updater.cjs');
 const { invitationFromArgs, validInviteUrl } = require('./invitations.cjs');
 const { createSyncBridge } = require('./sync-ipc.cjs');
+const { createLog, availablePort, waitForReady, explain, confirmUnpackedApp } = require('./startup.cjs');
 const { spawn } = require("node:child_process");
 const { existsSync, readFileSync, statSync, writeFileSync, mkdirSync, openSync, closeSync, unlinkSync } = require("node:fs");
 const { randomBytes } = require("node:crypto");
-const { get } = require("node:http");
 const { basename, dirname, join, resolve } = require("node:path");
 
 let serverProcess = null;
@@ -18,6 +18,8 @@ let localOrigin = '';
 let pendingInvitation=invitationFromArgs(process.argv);
 let sharing=null, updater=null;
 let resolvedDataRoot = '';
+let missingVaultPath = '';
+let log = null;
 
 function trustedFrame(event) {
   return Boolean(mainWindow && event.sender===mainWindow.webContents && event.senderFrame===mainWindow.webContents.mainFrame && localOrigin && new URL(event.senderFrame.url).origin===localOrigin);
@@ -93,12 +95,14 @@ function desktopSettingsPath() {
 }
 
 function savedVaultDirectory() {
+  missingVaultPath = '';
   try {
     const settings = JSON.parse(readFileSync(desktopSettingsPath(), "utf8"));
     const storedPath = String(settings.vaultPath || "").trim();
     if (!storedPath) return "";
     const candidate = resolve(storedPath);
     if (candidate && existsSync(candidate) && statSync(candidate).isDirectory()) return candidate;
+    missingVaultPath = candidate;
   } catch {
     // O cofre padrão continua disponível se a pasta escolhida sumir.
   }
@@ -118,49 +122,17 @@ function activeNotesDirectory() {
   return activeVaultIsCustom ? activeVaultPath : join(activeVaultPath, "notes");
 }
 
-function configuredPort(directory) {
+function configuredNetwork(directory) {
   try {
     const config = JSON.parse(readFileSync(join(directory, "pentamark.config.json"), "utf8"));
     const port = Number(config.port);
-    return port >= 1024 && port <= 65535 ? port : 3417;
+    return { port: port >= 1024 && port <= 65535 ? port : 3417, bind: typeof config.bind === 'string' && config.bind ? config.bind : '0.0.0.0' };
   } catch {
-    return 3417;
+    return { port: 3417, bind: '0.0.0.0' };
   }
 }
 
-function waitForServer(port, timeoutMs = 15_000) {
-  const started = Date.now();
-  return new Promise((resolveReady, reject) => {
-    const attempt = () => {
-      if (serverProcess?.exitCode !== null) {
-        reject(new Error("O servidor local encerrou antes de abrir a interface."));
-        return;
-      }
-      const request = get(`http://127.0.0.1:${port}/api/state`, (response) => {
-        const chunks = [];
-        response.on("data", (chunk) => chunks.push(chunk));
-        response.on("end", () => {
-          try {
-            const state = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-            if (response.statusCode === 200 && state.app === "PentaMark") resolveReady();
-            else retry();
-          } catch {
-            retry();
-          }
-        });
-      });
-      request.setTimeout(700, () => request.destroy());
-      request.on("error", retry);
-    };
-    const retry = () => {
-      if (Date.now() - started >= timeoutMs) reject(new Error("O PentaMark demorou demais para iniciar."));
-      else setTimeout(attempt, 180);
-    };
-    attempt();
-  });
-}
-
-function startServer(directory, vaultDirectory, customVault) {
+function startServer(directory, vaultDirectory, customVault, port) {
   const serverPath = join(appRoot(), "local", "server.mjs");
   serverProcess = spawn(process.execPath, [serverPath], {
     env: {
@@ -169,13 +141,15 @@ function startServer(directory, vaultDirectory, customVault) {
       PENTAMARK_DESKTOP: "1",
       PENTAMARK_USER_DATA_DIR: app.getPath('userData'),
       PENTAMARK_DATA_DIR: directory,
+      PENTAMARK_PORT: String(port),
       ...(customVault ? { PENTAMARK_VAULT_DIR: vaultDirectory } : {}),
     },
     windowsHide: true,
     stdio: ["ignore", "pipe", "pipe", "ipc"],
   });
-  serverProcess.stdout?.on("data", (chunk) => console.log(String(chunk).trimEnd()));
-  serverProcess.stderr?.on("data", (chunk) => console.error(String(chunk).trimEnd()));
+  serverProcess.stdout?.on("data", (chunk) => log.info(chunk));
+  serverProcess.stderr?.on("data", (chunk) => log.error(chunk));
+  serverProcess.on("exit", (code, signal) => log.info(`Serviço local encerrado: código ${code}, sinal ${signal}`));
 }
 
 const syncBridge = createSyncBridge({ getChild: () => serverProcess, trustedFrame,
@@ -187,7 +161,12 @@ const syncBridge = createSyncBridge({ getChild: () => serverProcess, trustedFram
 ipcMain.handle('pentamark:sync', (event, command) => syncBridge.invoke(event, command));
 app.on('will-quit', () => syncBridge.close());
 
-async function createWindow() {
+function splashStatus(text) {
+  if (!splashWindow || splashWindow.isDestroyed()) return;
+  void splashWindow.webContents.executeJavaScript(`document.querySelector('[role=status]').textContent=${JSON.stringify(text)}`).catch(() => {});
+}
+
+function openSplash() {
   splashWindow = new BrowserWindow({
     width: 460, height: 320, frame: false, resizable: false, show: false,
     backgroundColor: "#090c0f", title: "Abrindo PentaMark",
@@ -196,22 +175,56 @@ async function createWindow() {
   });
   splashWindow.once("ready-to-show", () => splashWindow?.show());
   splashWindow.on("closed", () => { splashWindow = null; });
-  await splashWindow.loadFile(join(__dirname, "splash.html"));
+  splashWindow.loadFile(join(__dirname, "splash.html")).catch(error => log.error(error));
+}
+
+/** A vault on a missing drive must not look like an empty, lost vault. */
+async function selectVault() {
+  for (;;) {
+    const selected = savedVaultDirectory();
+    if (selected || !missingVaultPath) return selected;
+    log.error(`Cofre escolhido não encontrado: ${missingVaultPath}`);
+    const { response } = await dialog.showMessageBox({
+      type: "warning", title: "PentaMark", noLink: true, defaultId: 0, cancelId: 3,
+      message: "A pasta do seu cofre não foi encontrada",
+      detail: `${missingVaultPath}\n\nEla pode estar em um disco desconectado ou ter sido movida. Nada foi apagado pelo PentaMark.`,
+      buttons: ["Tentar novamente", "Escolher outra pasta", "Abrir o cofre padrão", "Fechar"],
+    });
+    if (response === 0) continue;
+    if (response === 2) return "";
+    if (response === 3) return null;
+    const picked = await dialog.showOpenDialog({ title: "Abrir cofre do PentaMark", buttonLabel: "Abrir este cofre", properties: ["openDirectory"] });
+    if (picked.canceled || !picked.filePaths[0]) continue;
+    writeFileSync(desktopSettingsPath(), `${JSON.stringify({ vaultPath: resolve(picked.filePaths[0]) }, null, 2)}\n`, "utf8");
+  }
+}
+
+async function createWindow() {
+  const started = Date.now();
+  const mark = step => log.info(`${step} (+${Date.now() - started} ms)`);
+  openSplash();
   const directory = dataRoot();
-  const selectedVault = savedVaultDirectory();
+  const selectedVault = await selectVault();
+  if (selectedVault === null) { app.quit(); return; }
   activeVaultIsCustom = Boolean(selectedVault);
   activeVaultPath = selectedVault || defaultVaultDirectory();
-  const port = configuredPort(directory);
+  const network = configuredNetwork(directory);
+  const { port, reason } = await availablePort(network.port, network.bind);
+  if (reason) log.info(`Porta ${network.port} indisponível (${reason}); usando ${port} nesta sessão.`);
   localOrigin=`http://127.0.0.1:${port}`;
+  log.info(`Dados: ${directory} | Cofre: ${activeVaultPath} | Porta: ${port}`);
   sharing=createTailscaleSharing({app,safeStorage,shell,getPort:()=>port});
   updater=createUpdater({app,dataRoot,stopServer:async()=>{
     if(!serverProcess||serverProcess.exitCode!==null)return;
     const child=serverProcess;
     await new Promise(resolveStop=>{const timer=setTimeout(resolveStop,3000);child.once('exit',()=>{clearTimeout(timer);resolveStop();});child.kill();});
   }});
-  startServer(directory, activeVaultPath, activeVaultIsCustom);
-  await waitForServer(port);
-
+  startServer(directory, activeVaultPath, activeVaultIsCustom, port);
+  const ready = waitForReady(serverProcess, { onSlow: () => {
+    mark("O serviço local ainda está iniciando");
+    splashStatus("O disco está ocupado. Ainda abrindo seu cofre…");
+  } });
+  // Create the main window while the local service starts, not after it.
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -234,11 +247,23 @@ async function createWindow() {
     if (/^https?:/i.test(url)) void shell.openExternal(url);
     return { action: "deny" };
   });
-  mainWindow.once("ready-to-show", () => {
-    mainWindow?.show();
+  mainWindow.webContents.on("render-process-gone", (_event, details) => log.error(`Janela encerrada pelo sistema: ${details.reason} (${details.exitCode})`));
+  let shown = false;
+  const show = () => {
+    if (shown || !mainWindow || mainWindow.isDestroyed()) return;
+    shown = true;
+    mainWindow.show();
     splashWindow?.destroy();
-  });
-  await mainWindow.loadURL(`http://127.0.0.1:${port}`);
+    mark("Janela aberta");
+    confirmUnpackedApp();
+  };
+  await ready;
+  mark("Serviço local pronto");
+  mainWindow.once("ready-to-show", show);
+  // Closing the window while it finishes loading is not a startup failure.
+  await mainWindow.loadURL(localOrigin).catch(error => { if (!shown) throw error; log.error(error); });
+  // A failing graphics driver can suppress ready-to-show with a loaded page.
+  setTimeout(show, 3000);
 }
 
 app.setName("PentaMark");
@@ -343,19 +368,37 @@ const hasSingleInstanceLock = app.requestSingleInstanceLock();
 if (!hasSingleInstanceLock) app.quit();
 app.on("second-instance", (_event,argv) => {
   deliverInvitation(argv);
-  if (!mainWindow) { splashWindow?.focus(); return; }
+  if (!mainWindow || !mainWindow.isVisible()) { splashWindow?.focus(); return; }
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.focus();
 });
 app.on('open-url',(event,url)=>{event.preventDefault();deliverInvitation([url]);});
 if(app.isPackaged&&process.platform==='win32') app.setAsDefaultProtocolClient('pentamark',process.env.PORTABLE_EXECUTABLE_FILE||process.execPath);
-if (hasSingleInstanceLock) app.whenReady().then(createWindow).catch((error) => {
+async function startupFailed(error) {
+  failing = true;
+  log.error(error);
   splashWindow?.destroy();
-  dialog.showErrorBox("PentaMark não iniciou", error instanceof Error ? error.message : String(error));
+  mainWindow?.destroy();
+  const { response } = await dialog.showMessageBox({
+    type: "error", title: "PentaMark não iniciou", noLink: true, defaultId: 0, cancelId: 1,
+    message: "O PentaMark não conseguiu abrir",
+    detail: `${explain(error)}\n\nSuas notas não foram alteradas.\nRegistro: ${log.path}`,
+    buttons: ["Mostrar registro", "Fechar"],
+  });
+  if (response === 0) shell.showItemInFolder(log.path);
   app.quit();
-});
+}
+if (hasSingleInstanceLock) {
+  log = createLog(join(app.getPath('userData'), 'logs'));
+  log.info(`PentaMark ${app.getVersion()} | Electron ${process.versions.electron} | Windows ${process.getSystemVersion()}`);
+  process.on('uncaughtException', error => log.error(error));
+  process.on('unhandledRejection', error => log.error(error));
+  app.on('child-process-gone', (_event, details) => log.error(`Processo ${details.type} encerrado: ${details.reason} (${details.exitCode})`));
+  app.whenReady().then(createWindow).catch(startupFailed);
+}
 
-app.on("window-all-closed", () => app.quit());
+let failing = false;
+app.on("window-all-closed", () => { if (!failing) app.quit(); });
 app.on("before-quit", () => {
   if (serverProcess && serverProcess.exitCode === null) serverProcess.kill();
 });
