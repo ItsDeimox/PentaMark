@@ -32,7 +32,7 @@ function canListen(port, host) {
 
 /** Windows (Hyper-V, WSL) may reserve port ranges that change on every boot, and
  * another program may own the port. Neither may stop a local editor from opening. */
-async function availablePort(preferred, host, { attempts = 40, waitMs = 2500 } = {}) {
+async function availablePort(preferred, host, { attempts = 40, waitMs = Number(process.env.PENTAMARK_PORT_WAIT_MS) || 2500 } = {}) {
   let reason = '';
   // The previous session may still be closing; prefer keeping the usual address.
   for (const deadline = Date.now() + waitMs; Date.now() < deadline;) {

@@ -169,6 +169,14 @@ export function attachEnergyHover(root:HTMLElement,canvas:HTMLCanvasElement,mesh
   };
 }
 
+// Every change repaints the background and each translucent panel above it. The
+// pulses travel about 100px a second, so 30 steps look the same as 60 or 144.
+// Durations and delays are whole steps: all pulses move in the same frame.
+const AMBIENT_STEPS_PER_SECOND=30;
+// Without a usable GPU one repaint can take a third of a second and starve
+// typing. After ten such seconds the pulses rest where they are.
+const AMBIENT_SLOW_FRAME_MS=80,AMBIENT_CHECK_MS=2000,AMBIENT_SLOW_CHECKS=5;
+
 /** Original SVG dash travel: the luminous stroke bends with the circuit itself. */
 export function attachAmbientSignals(host:HTMLElement,width:number,height:number,enabled:boolean) {
   if(!enabled)return()=>{};
@@ -186,20 +194,35 @@ export function attachAmbientSignals(host:HTMLElement,width:number,height:number
     for(const name of ['pm-signal-track','pm-signal-halo','pm-signal-packet']){
       const path=document.createElementNS(ns,'path');path.setAttribute('class',name);
       path.setAttribute('d',d);path.setAttribute('pathLength','1000');svg.append(path);
+      const seconds=16+i%5*3;
       if(name!=='pm-signal-track')animations.push(path.animate([{strokeDashoffset:'0'},{strokeDashoffset:'-1000'}],
-        {duration:(16+i%5*3)*1000,delay:-i*3700,iterations:Infinity}));
+        {duration:seconds*1000,delay:-i*3700,iterations:Infinity,easing:`steps(${seconds*AMBIENT_STEPS_PER_SECOND})`}));
     }
   }
-  let focused=document.hasFocus();
+  let focused=document.hasFocus(),resting=false,slow=0,timer=0,frame=0;
+  const check=()=>{
+    const gaps:number[]=[];let last=0;
+    const sample=(now:number)=>{
+      if(last)gaps.push(now-last);last=now;
+      if(gaps.length<5){frame=requestAnimationFrame(sample);return;}
+      slow=gaps.sort((a,b)=>a-b)[2]>AMBIENT_SLOW_FRAME_MS?slow+1:0;
+      if(slow>=AMBIENT_SLOW_CHECKS){resting=true;sync();}
+      else timer=window.setTimeout(check,AMBIENT_CHECK_MS);
+    };
+    frame=requestAnimationFrame(sample);
+  };
   const sync=()=>{
-    const running=enabled&&!document.hidden&&!reduced.matches&&focused;
-    host.style.visibility=running?'visible':'hidden';
+    const visible=enabled&&!document.hidden&&!reduced.matches&&focused,running=visible&&!resting;
+    clearTimeout(timer);cancelAnimationFrame(frame);
+    host.style.visibility=visible?'visible':'hidden';
     animations.forEach(animation=>running?animation.play():animation.pause());
+    if(running)timer=window.setTimeout(check,AMBIENT_CHECK_MS);
   };
   const blur=()=>{focused=false;sync();},focus=()=>{focused=true;sync();};
   sync();document.addEventListener('visibilitychange',sync);reduced.addEventListener('change',sync);
   window.addEventListener('blur',blur);window.addEventListener('focus',focus);
   return()=>{
+    clearTimeout(timer);cancelAnimationFrame(frame);
     animations.forEach(a=>a.cancel());svg.remove();
     document.removeEventListener('visibilitychange',sync);reduced.removeEventListener('change',sync);
     window.removeEventListener('blur',blur);window.removeEventListener('focus',focus);

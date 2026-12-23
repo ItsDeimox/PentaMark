@@ -103,7 +103,7 @@ test('packaged Windows: manual replica boots offline, saves, restarts, rejects s
       origin: `https://${unavailableName}:${hostPort}`, offlineEnabled: true, mode: 'manual' };
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
       !/^(ELECTRON_RUN_AS_NODE|NODE_OPTIONS|PENTAMARK_.*|PORTABLE_EXECUTABLE_.*)$/i.test(key)));
-    Object.assign(env, { PENTAMARK_USER_DATA_DIR: userData, PENTAMARK_DATA_DIR: data, PENTAMARK_VAULT_DIR: vault });
+    Object.assign(env, { PENTAMARK_USER_DATA_DIR: userData, PENTAMARK_DATA_DIR: data, PENTAMARK_VAULT_DIR: vault, PENTAMARK_PORT_WAIT_MS: '25000' });
     assert.ok(!Object.keys(env).some(key => key.toUpperCase() === 'ELECTRON_RUN_AS_NODE'));
     function killOwned() {
       const child = app?.process();
