@@ -32,6 +32,7 @@ test('an occupied port moves this session to the next free one', async t => {
   const { port } = owner.address();
   const result = await availablePort(port, '127.0.0.1', { waitMs: 200 });
   assert.ok(result.port > port); assert.equal(result.reason, 'EADDRINUSE');
+  assert.ok((await availablePort(port, '0.0.0.0', { waitMs: 200 })).port > port, 'a port held only on the loopback address is not free');
   await new Promise(done => owner.close(done));
   assert.deepEqual(await availablePort(port, '127.0.0.1'), { port, reason: '' });
   const closing = createServer(); await new Promise(done => closing.listen(port, '127.0.0.1', done));

@@ -30,17 +30,27 @@ function canListen(port, host) {
   });
 }
 
+/** Windows lets 0.0.0.0 share a port that another program holds on 127.0.0.1.
+ * The window connects to 127.0.0.1, so it would talk to the other program. */
+async function canServe(port, host) {
+  for (const address of new Set([host, '127.0.0.1'])) {
+    const result = await canListen(port, address);
+    if (!result.ok) return result;
+  }
+  return { ok: true };
+}
+
 /** Windows (Hyper-V, WSL) may reserve port ranges that change on every boot, and
  * another program may own the port. Neither may stop a local editor from opening. */
 async function availablePort(preferred, host, { attempts = 40, waitMs = Number(process.env.PENTAMARK_PORT_WAIT_MS) || 2500 } = {}) {
   let reason = '';
   // The previous session may still be closing; prefer keeping the usual address.
   for (const deadline = Date.now() + waitMs; Date.now() < deadline;) {
-    if ((await canListen(preferred, host)).code !== 'EADDRINUSE') break;
+    if ((await canServe(preferred, host)).code !== 'EADDRINUSE') break;
     await new Promise(resolve => setTimeout(resolve, 150));
   }
   for (let port = preferred; port < preferred + attempts && port <= 65535; port++) {
-    const result = await canListen(port, host);
+    const result = await canServe(port, host);
     if (result.ok) return { port, reason };
     if (!['EADDRINUSE', 'EACCES'].includes(result.code)) return { port: preferred, reason: result.code };
     reason ||= result.code;
