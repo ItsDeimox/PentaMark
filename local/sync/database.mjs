@@ -16,8 +16,10 @@ export function openDatabase(path) {
       const fd=openSync(backup,'r+');try{fsyncSync(fd);}finally{closeSync(fd);}
     }
     db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON');
-    if (version === 0) { // A current store needs no durable write just to be opened.
-      const schema = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8').replace(/^PRAGMA[^;]*;\s*/gm, '');
+    const schema = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8').replace(/^PRAGMA[^;]*;\s*/gm, '');
+    const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row => row.name));
+    // A complete current store needs no durable write just to be opened.
+    if (version === 0 || [...schema.matchAll(/CREATE TABLE IF NOT EXISTS (\w+)/g)].some(([, name]) => !tables.has(name))) {
       transaction(db, () => { db.exec(schema); db.exec('PRAGMA user_version=1'); });
     }
     return db;

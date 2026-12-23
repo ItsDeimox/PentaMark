@@ -603,6 +603,7 @@ test('round1 unscannable known entry retains its live version and reports diagno
   const outside = join(f.root, 'outside'); await mkdir(outside);
   await symlink(outside, join(f.vaultRoot, 'folder'), 'junction');
   await f.reopen();
+  await f.host.rescan(); // The desktop observes the whole vault only after opening.
   assert.equal(f.host.history(a.confirmed.entryId).at(-1).deleted, false);
   assert.ok(f.host.scanDiagnostics().some(d => d.code === 'symlink'));
   assert.equal((await f.host.apply(await put(f, 'safe', null, 'other.md'))).status, 'applied');
