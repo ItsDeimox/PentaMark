@@ -1,7 +1,7 @@
 name: Approved workspace regression
 on:
   push:
-    branches: [agent/approved-visual-guide]
+    branches: [agent/approved-visual-guide, fix/desktop-startup]
   pull_request:
     branches: [main]
 permissions:
