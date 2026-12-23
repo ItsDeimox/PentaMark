@@ -61,7 +61,32 @@ export function splitLinkTarget(value: string) {
   return { path: (cutAt >= 0 ? value.slice(0, cutAt) : value).trim(), fragment: cutAt >= 0 ? value.slice(cutAt) : "" };
 }
 
+/** Same comparison as localeCompare(…, { sensitivity: "accent" }), without
+ * building a collator for every pair. */
+const compareAccent = new Intl.Collator(undefined, { sensitivity: "accent" }).compare;
+
+/** Links are resolved again on every keystroke, against every file. The lists
+ * are replaced, never mutated, so an answer holds for as long as its list. */
+function perList<T>(resolve: (value: string, activePath: string, list: T) => unknown) {
+  const lists = new WeakMap<object, Map<string, unknown>>();
+  return (value: string, activePath: string, list: T & object) => {
+    let known = lists.get(list);
+    if (!known) lists.set(list, known = new Map());
+    const key = `${activePath}\n${value}`;
+    if (!known.has(key)) {
+      if (known.size >= 5000) known.clear();
+      known.set(key, resolve(value, activePath, list));
+    }
+    return known.get(key);
+  };
+}
+
+const cachedNotePath = perList<NoteMeta[]>((value, activePath, notes) => findNotePath(value, { activePath, notes }));
 export function resolveNotePath(value: string, context: MarkdownContext) {
+  return cachedNotePath(value, context.activePath, context.notes) as string;
+}
+
+function findNotePath(value: string, context: Pick<MarkdownContext, "activePath" | "notes">) {
   const { path } = splitLinkTarget(value);
   if (!path) return context.activePath;
   const requested = normalizeLinkPath(path).replace(/\.md$/i, "");
@@ -69,10 +94,10 @@ export function resolveNotePath(value: string, context: MarkdownContext) {
   const relative = normalizeLinkPath(joinPath(parent, decodedLink(path))).replace(/\.md$/i, "");
   const candidates = (/^\.{1,2}[\\/]/.test(decodedLink(path)) ? [relative] : [requested, relative]).filter(Boolean);
   for (const candidate of candidates) {
-    const exact = context.notes.find((note) => note.path.replace(/\.md$/i, "").localeCompare(candidate, undefined, { sensitivity: "accent" }) === 0);
+    const exact = context.notes.find((note) => compareAccent(note.path.replace(/\.md$/i, ""), candidate) === 0);
     if (exact) return exact.path;
   }
-  const byName = context.notes.filter((note) => titleOf(note.path).localeCompare(baseName(requested), undefined, { sensitivity: "accent" }) === 0);
+  const byName = context.notes.filter((note) => compareAccent(titleOf(note.path), baseName(requested)) === 0);
   return byName.length === 1 ? byName[0].path : "";
 }
 
@@ -85,17 +110,22 @@ export function resolveFolderPath(value: string, context: MarkdownContext) {
   return candidates.map(candidate => context.folders.find(folder => folder.localeCompare(candidate, undefined, { sensitivity: "accent" }) === 0)).find(Boolean) || "";
 }
 
+const cachedAsset = perList<AssetMeta[]>(findAsset);
 export function resolveAssetTarget(value: string, activePath: string, assets: AssetMeta[]) {
+  return cachedAsset(value, activePath, assets) as AssetMeta | null;
+}
+
+function findAsset(value: string, activePath: string, assets: AssetMeta[]) {
   const raw = splitLinkTarget(value).path;
   const requested = normalizeLinkPath(raw);
   const parent = parentOf(activePath);
   const relative = normalizeLinkPath(joinPath(parent, decodedLink(raw)));
   const candidates = /^\.{1,2}[\\/]/.test(decodedLink(raw)) ? [relative] : [requested, relative, normalizeLinkPath(joinPath("assets", requested))];
   for (const candidate of candidates) {
-    const match = assets.find((asset) => asset.path.localeCompare(candidate, undefined, { sensitivity: "accent" }) === 0);
+    const match = assets.find((asset) => compareAccent(asset.path, candidate) === 0);
     if (match) return match;
   }
-  const byName = assets.filter((asset) => baseName(asset.path).localeCompare(baseName(requested), undefined, { sensitivity: "accent" }) === 0);
+  const byName = assets.filter((asset) => compareAccent(baseName(asset.path), baseName(requested)) === 0);
   return byName.length === 1 ? byName[0] : null;
 }
 

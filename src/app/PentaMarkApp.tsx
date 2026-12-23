@@ -734,7 +734,10 @@ export default function PentaMarkApp() {
     return () => { window.removeEventListener("pointerdown", close); window.removeEventListener("resize", close); window.removeEventListener("keydown", key); };
   }, []);
 
-  const html = useMemo(() => sanitizeMarkdown(content, markdownContext), [content, markdownContext]);
+  // Only the reading pane shows this. Rendering the whole note on every
+  // keystroke of the live editor would delay typing for nothing.
+  const showsPreview = viewMode === "preview" || viewMode === "split";
+  const html = useMemo(() => showsPreview ? sanitizeMarkdown(content, markdownContext) : "", [content, markdownContext, showsPreview]);
   const words = useMemo(() => content.trim() ? content.trim().split(/\s+/).length : 0, [content]);
   const allFolders = useMemo(() => ["", ...vault.folders], [vault.folders]);
   const activeLock = vault.locks.find((item) => item.path === activePath && item.clientId !== clientId) || null;
@@ -1422,7 +1425,7 @@ export default function PentaMarkApp() {
             </div>
           )}
           {viewMode === "split" && <div className="pm-split-resizer" onPointerDown={resizeSplit} />}
-          {(viewMode === "preview" || viewMode === "split") && <DocumentSurface mode="preview" ref={previewPaneRef} onWheel={editorWheel} onScroll={() => syncPaneScroll("preview")}><MarkdownContent html={html} context={markdownContext} onMouseMove={(event) => handleLinkPreviewMove(event)} onMouseLeave={scheduleLinkPreviewClose} onDragStart={(event) => { if (canEditActive) handleKanbanDragStart(event); }} onDragOver={(event) => { const drop = (event.target as HTMLElement).closest("[data-pm-kanban-drop]"); if (drop && event.dataTransfer.types.includes("application/x-pentamark-kanban")) { event.preventDefault(); drop.classList.add("pm-kanban-drop-active"); } }} onDragEnd={(event) => event.currentTarget.querySelectorAll(".pm-kanban-card--dragging,.pm-kanban-drop-active").forEach((element) => element.classList.remove("pm-kanban-card--dragging", "pm-kanban-drop-active"))} onDrop={staticKanbanDrop} onClick={(event) => { if (staticKanbanClick(event)) return; if (handleMarkdownAsset(event)) return; toggleRenderedCheckbox(event); if (!(event.target as HTMLElement).matches('input[type="checkbox"]')) handleMarkdownLink(event); }} /></DocumentSurface>}
+          {showsPreview && <DocumentSurface mode="preview" ref={previewPaneRef} onWheel={editorWheel} onScroll={() => syncPaneScroll("preview")}><MarkdownContent html={html} context={markdownContext} onMouseMove={(event) => handleLinkPreviewMove(event)} onMouseLeave={scheduleLinkPreviewClose} onDragStart={(event) => { if (canEditActive) handleKanbanDragStart(event); }} onDragOver={(event) => { const drop = (event.target as HTMLElement).closest("[data-pm-kanban-drop]"); if (drop && event.dataTransfer.types.includes("application/x-pentamark-kanban")) { event.preventDefault(); drop.classList.add("pm-kanban-drop-active"); } }} onDragEnd={(event) => event.currentTarget.querySelectorAll(".pm-kanban-card--dragging,.pm-kanban-drop-active").forEach((element) => element.classList.remove("pm-kanban-card--dragging", "pm-kanban-drop-active"))} onDrop={staticKanbanDrop} onClick={(event) => { if (staticKanbanClick(event)) return; if (handleMarkdownAsset(event)) return; toggleRenderedCheckbox(event); if (!(event.target as HTMLElement).matches('input[type="checkbox"]')) handleMarkdownLink(event); }} /></DocumentSurface>}
           {viewMode === "live" && (
             <DocumentSurface mode="live" onWheel={editorWheel} onKeyDown={keyboardFormat}>
               <LivePreviewEditor

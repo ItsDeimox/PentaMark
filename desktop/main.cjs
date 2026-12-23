@@ -177,7 +177,8 @@ function openSplash() {
   });
   splashWindow.once("ready-to-show", () => splashWindow?.show());
   splashWindow.on("closed", () => { splashWindow = null; });
-  splashWindow.loadFile(join(__dirname, "splash.html")).catch(error => log.error(error));
+  // Closing the splash before it finished loading is the normal, fast case.
+  splashWindow.loadFile(join(__dirname, "splash.html")).catch(error => { if (splashWindow) log.error(error); });
 }
 
 /** A vault on a missing drive must not look like an empty, lost vault. */

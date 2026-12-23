@@ -95,7 +95,8 @@ test('packaged Windows: manual replica boots offline, saves, restarts, rejects s
     // connection and immediately reset it. The sync service is unreachable.
     const unreachable = createServer(socket => { hostConnections++; socket.destroy(); });
     const hostPort = await listen(unreachable);
-    const reservation = createServer();
+    // The previous session's page may still try to reconnect while it closes.
+    const reservation = createServer(socket => { socket.on('error', () => {}); socket.destroy(); });
     const localPort = await listen(reservation);
     const unavailableName = `native-${randomUUID()}.invalid.ts.net`;
     const profile = { vaultId: randomUUID(), serverId: randomUUID(), replicaId: randomUUID(),
