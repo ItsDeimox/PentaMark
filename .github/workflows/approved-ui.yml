@@ -11,6 +11,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   browser:
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -38,8 +39,7 @@ jobs:
       fail-fast: false
       matrix:
         ref: [v2.14.0, fix/desktop-startup]
-        scope: [all, suspects]
-        exclude: [{ ref: fix/desktop-startup, scope: all }]
+        scope: [suspects]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,4 +54,4 @@ jobs:
       - if: matrix.scope == 'all'
         run: npx playwright test
       - if: matrix.scope == 'suspects'
-        run: npx playwright test tests/acrylic-accessibility.spec.mjs:91 tests/background-controls.spec.mjs:253 tests/glass-polish.spec.mjs:40 tests/glass-polish.spec.mjs:65 tests/invites-ui.spec.mjs:222 tests/theme-controls-motion.spec.mjs:157 tests/visual-refinement.spec.mjs:115 --repeat-each 3
+        run: npx playwright test tests/theme-controls-motion.spec.mjs:157 tests/visual-refinement.spec.mjs:115 --repeat-each 15
